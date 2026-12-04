@@ -1,12 +1,20 @@
 /** Lectura de pedidos por reglas, sin IA. Es instantánea y siempre da el mismo
- *  resultado. Usa expresiones regulares para:
+ *  resultado. Desarma cada línea con expresiones regulares:
  *   - cantidades: "3 pallets", "3 pal", "3.402 botellas", "6000 u."
  *   - atributos: color (verde = oliva, blanca = flint = blanco…), boca
  *     (tapón = corcho, rosca, corona, pilfer), línea (liviana = eco, pesada,
  *     premium) y capacidad (750, 750cc, 0,75 l).
- *  Y un puntaje por palabras clave contra la descripción, el color, la familia
- *  y los "Otros nombres" de cada SKU. Si un atributo del pedido contradice al
- *  SKU (pidió tapón y el SKU es rosca), ese SKU queda muy abajo. */
+ *   - palabras del modelo: Cónica, Baja, Meritage, Bordalesa, Nobile…
+ *  Y decide como un árbol de decisión, en pasos:
+ *   1. Descarta todo SKU que contradiga algo que el pedido dice (pidió oliva y
+ *      es blanca, pidió tapón y es rosca, pidió 750 y es 1125, las botellas por
+ *      pallet no coinciden).
+ *   2. Si la línea tiene un "Otro nombre" de algún SKU, quedan solo esos.
+ *   3. Quedan los que tienen MÁS palabras y atributos del pedido: nadie gana
+ *      ignorando una palabra que otro sí tiene.
+ *   4. Entre los que quedan, gana el que menos cosas agrega que el pedido no
+ *      dijo (Eco/Pesada, rosca/tapón, otra capacidad que 750…). Si empatan,
+ *      no elige: muestra las opciones para que la persona elija. */
 
 export interface SkuParaLeer {
   sku: number
@@ -27,15 +35,19 @@ export interface FilaLeida {
   nota: string | null
   /** Otros SKUs posibles, del más al menos parecido. */
   alternativas?: number[]
+  /** Varios SKUs coinciden igual con lo que dice el pedido: no se elige ninguno
+   *  y se muestran como opciones (la IA tampoco podría saber cuál es). */
+  empate?: boolean
 }
 
 /** Atributos que se reconocen con expresiones regulares (sobre texto ya normalizado). */
 const ATRIBUTOS: Record<string, [string, RegExp][]> = {
+  // Esmeralda va antes que oliva: "verde claro" es esmeralda, no oliva.
   color: [
-    ['oliva', /\b(oliva|verde|verdes|vde|green)\b/],
-    ['blanco', /\b(blanc[oa]s?|flint|transparente|cristal|bco|bca)\b/],
+    ['esmeralda', /\b(esmeraldas?|esm|verde claro)\b/],
+    ['oliva', /\b(olivas?|verdes?|vde|green)\b/],
+    ['blanco', /\b(blanc[oa]s?|flint|transparentes?|cristal|bco|bca|incoloras?)\b/],
     ['ambar', /\b(ambar|amb|caramelo|marron)\b/],
-    ['esmeralda', /\b(esmeralda|esm|verde claro)\b/],
   ],
   boca: [
     ['tapon', /\b(tapon|tapones|corcho|corchos|boca corcho|bc)\b/],
@@ -78,12 +90,11 @@ function atributos(n: string): Record<string, string> {
     if (hit) r[grupo] = hit[0]
   }
   // Capacidad: 750 / 1125 / 355 / 0,75 l / 1 l.
-  const cap = n.match(/\b(\d{3,4})\b/) ?? null
-  if (cap) r.capacidad = cap[1]
-  else {
-    const litros = n.match(/\b(\d+)\s(\d+)?\s?(?:l|lt|litros?)\b/)
-    if (litros) r.capacidad = String(Math.round(Number(`${litros[1]}.${litros[2] ?? 0}`) * 1000))
-  }
+  // Primero en litros ("1,125 l" queda "1 125 l"), así el 125 no se toma por capacidad.
+  const litros = n.match(/\b(\d+)(?:\s(\d+))?\s(?:l|lt|lts|litros?)\b/)
+  const cap = n.match(/\b(\d{3,4})\b/)
+  if (litros) r.capacidad = String(Math.round(Number(`${litros[1]}.${litros[2] ?? 0}`) * 1000))
+  else if (cap) r.capacidad = cap[1]
   return r
 }
 
@@ -114,72 +125,155 @@ function cantidades(linea: string) {
   return { pallets: pal ? Number(pal[1].replace(',', '.')) : null, botellas: bot ? entero(bot[1]) : null }
 }
 
-interface Clave { sku: SkuParaLeer; attrs: Record<string, string>; palabras: string[]; frases: string[] }
+interface Clave {
+  sku: SkuParaLeer
+  attrs: Record<string, string>
+  /** Palabras del modelo en la descripción (pesan más) y en la familia. */
+  desc: Set<string>
+  fam: Set<string>
+  frases: string[]
+}
+
+/** Grupos de atributos que se comparan (capacidad incluida). */
+const GRUPOS = ['color', 'boca', 'linea', 'capacidad'] as const
 
 function preparar(catalogo: SkuParaLeer[]): Clave[] {
   return catalogo.filter((s) => s.estado === 'ACTIVO').map((s) => {
-    const n = normalizar(`${s.descripcion} ${s.color ?? ''}`)
-    return {
-      sku: s,
-      attrs: atributos(n),
-      palabras: [...new Set([...palabrasClave(n), ...palabrasClave(normalizar(s.familia ?? ''))])],
-      frases: (s.sinonimos ?? '').split(/[,;]/).map((x) => normalizar(x)).filter(Boolean),
+    const nd = normalizar(s.descripcion)
+    const attrs = atributos(nd)
+    // El color de la descripción manda: si la columna Color dice otra cosa
+    // (dato mal cargado), no puede hacer que una "Blanca" pase por oliva.
+    if (!attrs.color && s.color) {
+      const c = atributos(normalizar(s.color)).color
+      if (c) attrs.color = c
     }
+    const desc = new Set(palabrasClave(nd))
+    const fam = new Set(palabrasClave(normalizar(s.familia ?? '')).filter((p) => !desc.has(p)))
+    return { sku: s, attrs, desc, fam, frases: (s.sinonimos ?? '').split(/[,;]/).map((x) => normalizar(x)).filter(Boolean) }
   })
 }
 
-/** Puntaje (0..1, o 1..2 si coincide un "Otro nombre"): cuánto de la línea explica el SKU y cuánto del SKU aparece en la línea. */
-function puntaje(c: Clave, linea: { attrs: Record<string, string>; palabras: Set<string>; plana: string; upp: number | null }) {
-  let enComun = 0
-  let delSku = 0
-  let deLinea = 0
-  let contradice = 0
-  for (const g of ['color', 'boca', 'linea', 'capacidad']) {
-    const a = linea.attrs[g]
+/** Una palabra del pedido coincide con una del SKU si es igual o si una es
+ *  abreviatura de la otra ("merit" = meritage, "bord" = bordalesa), desde 4 letras. */
+const parecida = (a: string, b: string) => a === b || (a.length >= 4 && b.length >= 4 && (a.startsWith(b) || b.startsWith(a)))
+const tiene = (palabras: Set<string>, p: string) => [...palabras].some((q) => parecida(p, q))
+
+interface Linea { attrs: Record<string, string>; palabras: string[]; plana: string; upp: number | null }
+
+interface Evaluado {
+  c: Clave
+  /** Cosas que el pedido dice y este SKU contradice. */
+  contra: string[]
+  /** Cuánto de lo que dice el pedido tiene este SKU (más = mejor). */
+  cubre: number
+  /** Cuánto agrega este SKU que el pedido no dijo (menos = mejor). */
+  sobra: number
+  /** Largo del "Otro nombre" que aparece en la línea (0 = ninguno). */
+  sinonimo: number
+  /** Qué tiene de más, para explicar un empate ("Eco", "Rosca"…). */
+  extras: string[]
+}
+
+function evaluar(c: Clave, l: Linea): Evaluado {
+  const contra: string[] = []
+  const extras: string[] = []
+  let cubre = 0
+  let sobra = 0
+  for (const g of GRUPOS) {
+    const a = l.attrs[g]
     const b = c.attrs[g]
-    let peso = g === 'capacidad' ? 1.5 : 1
-    // Si el pedido no dice la capacidad, se asume la habitual (750): no resta;
-    // una capacidad distinta (1125, 355…) sí resta, porque no se pidió.
-    if (g === 'capacidad' && !a) {
-      if (b === '750') continue
-      peso = 2
-    }
-    if (b) delSku += peso
-    if (a) deLinea += peso
     if (a && b) {
-      if (a === b) enComun += peso
-      else contradice++
+      if (a === b) cubre += 1
+      else contra.push(`${g}: pidió ${a} y es ${b}`)
+    } else if (b && !a) {
+      // Lo que el pedido no dice: si no lo dice, la capacidad habitual es 750
+      // (otra capacidad pesa más); Eco/Pesada, color o boca, un punto.
+      if (g === 'capacidad') {
+        if (b !== '750') { sobra += 2; extras.push(b) }
+      } else { sobra += 1; extras.push(b) }
     }
   }
-  // Si el pedido trae pallets y botellas, sus unidades por pallet tienen que
-  // coincidir con las del SKU (ej. 4.872 / 4 = 1.218). Es una pista muy fuerte.
+  // Botellas ÷ pallets del pedido contra las unidades por pallet del SKU: ayuda
+  // a desempatar (Eco 1.218 / Pesada 1.134), pero no pasa por encima de las
+  // palabras, porque el cliente puede redondear o armar otro pallet.
   const up = c.sku.unidades_pallet
-  if (linea.upp && up) {
-    if (Math.abs(linea.upp - up) <= up * 0.01) { enComun += 2; delSku += 2; deLinea += 2 }
-    else contradice++
+  if (l.upp && up) {
+    if (Math.abs(l.upp - up) <= up * 0.01) cubre += 0.5
+    else { sobra += 1; extras.push(`${up} por pallet`) }
   }
-  // Otros nombres cargados por Javier: mandan sobre la descripción. Si la línea
-  // tiene uno, ese SKU gana a cualquiera que no lo tenga (puntaje 1 a 2) y entre
-  // los que lo tienen deciden color, boca, línea y capacidad. Una contradicción
-  // (pidió rosca y es tapón) igual lo baja.
-  const sinonimo = c.frases.some((f) => ` ${linea.plana} `.includes(` ${f} `))
-  if (sinonimo) {
-    const pa = deLinea ? enComun / deLinea : 1
-    const ra = delSku ? enComun / delSku : 1
-    const fa = pa + ra ? (2 * pa * ra) / (pa + ra) : 0
-    return (1 + fa) * (contradice ? 0.35 ** contradice : 1)
+  // "Otros nombres": la frase más larga que aparezca en la línea.
+  const frase = c.frases.filter((f) => ` ${l.plana} `.includes(` ${f} `)).sort((a, b) => b.length - a.length)[0]
+  const delSinonimo = new Set(frase ? palabrasClave(frase) : [])
+  // Palabras del modelo: en la descripción o en un "Otro nombre" valen 1; solo en la familia, 0,75.
+  for (const p of l.palabras) {
+    if (delSinonimo.has(p) || tiene(c.desc, p)) cubre += 1
+    else if (tiene(c.fam, p)) cubre += 0.75
   }
-  for (const p of c.palabras) {
-    delSku += 1.5 // modelo/familia (Cónica, Baja, Nobile…) es lo que más distingue
-    if (linea.palabras.has(p)) enComun += 1.5
+  for (const p of c.desc) if (!l.palabras.some((q) => parecida(p, q))) { sobra += 1; extras.push(p) }
+  return { c, contra, cubre, sobra, sinonimo: frase ? frase.length : 0, extras }
+}
+
+const ETIQUETA: Record<string, string> = {
+  eco: 'Eco', pesada: 'Pesada', premium: 'Premium', tapon: 'Tapón', rosca: 'Rosca', corona: 'Corona', pilfer: 'Pilfer',
+  oliva: 'Oliva', blanco: 'Blanca', ambar: 'Ámbar', esmeralda: 'Esmeralda',
+}
+const etiqueta = (x: string) => ETIQUETA[x] ?? (/^\d+$/.test(x) ? `${x} cc` : x.charAt(0).toUpperCase() + x.slice(1))
+
+/** Lee una línea ya desarmada y decide el SKU. */
+function decidir(claves: Clave[], l: Linea) {
+  const todos = claves.map((c) => evaluar(c, l))
+  const orden = (a: Evaluado, b: Evaluado) =>
+    b.sinonimo - a.sinonimo || b.cubre - a.cubre || a.sobra - b.sobra || a.c.sku.descripcion.localeCompare(b.c.sku.descripcion)
+
+  // 1) Fuera los que contradicen lo que el pedido dice.
+  let quedan = todos.filter((e) => !e.contra.length)
+  // 2) Si la línea tiene un "Otro nombre", quedan solo los que lo tienen.
+  const conSinonimo = quedan.filter((e) => e.sinonimo)
+  if (conSinonimo.length) {
+    const largo = Math.max(...conSinonimo.map((e) => e.sinonimo))
+    quedan = conSinonimo.filter((e) => e.sinonimo === largo)
   }
-  for (const p of linea.palabras) if (!c.palabras.includes(p)) deLinea += 1.5
-  deLinea += [...linea.palabras].filter((p) => c.palabras.includes(p)).length * 1.5
-  if (!enComun) return 0
-  const p = enComun / deLinea
-  const r = enComun / delSku
-  const f = (2 * p * r) / (p + r)
-  return f * (contradice ? 0.35 ** contradice : 1)
+  // 3) Quedan los que tienen más de lo que dice el pedido.
+  const maxCubre = Math.max(0, ...quedan.map((e) => e.cubre))
+  // Para reconocer el producto hace falta una palabra del modelo, un "Otro
+  // nombre", o al menos dos atributos (ej. "ámbar 1000").
+  const reconoce = (e: Evaluado) => e.sinonimo > 0 || l.palabras.some((p) => tiene(e.c.desc, p) || tiene(e.c.fam, p)) || e.cubre >= 2
+  quedan = quedan.filter((e) => e.cubre === maxCubre && maxCubre > 0 && reconoce(e)).sort(orden)
+
+  if (!quedan.length) {
+    // Nada sin contradicciones: sugerir los más parecidos, aunque choquen en algo.
+    const parecidos = todos.filter((e) => e.cubre > 0 && reconoce(e)).sort((a, b) => a.contra.length - b.contra.length || orden(a, b))
+    const choque = parecidos[0]?.contra.length ? parecidos[0].contra : []
+    return {
+      sku: null, confianza: 'baja' as const, empate: false, parecido: parecidos[0]?.cubre ?? 0,
+      alternativas: parecidos.slice(0, 4).map((e) => e.c.sku.sku),
+      nota: choque.length
+        ? `Ningún producto coincide con todo lo que dice el pedido (${choque.join('; ').replace(/\b(oliva|blanco|ambar|esmeralda|eco|pesada|premium|tapon|rosca|corona|pilfer)\b/g, (x) => etiqueta(x).toLowerCase())}). Elegilo a mano.`
+        : 'No se reconoció el producto. Elegilo a mano o cargá sus "Otros nombres" en SKUs.',
+    }
+  }
+  const [mejor, segundo] = quedan
+  // 4) Gana el que menos agrega. Si empatan, se muestran las opciones.
+  if (segundo && segundo.sobra === mejor.sobra) {
+    const empatados = quedan.filter((e) => e.sobra === mejor.sobra)
+    const diferencias = [...new Set(empatados.flatMap((e) => e.extras))]
+      .filter((x) => !empatados.every((e) => e.extras.includes(x))).map(etiqueta)
+    return {
+      sku: null, confianza: 'baja' as const, empate: true, parecido: mejor.cubre,
+      alternativas: empatados.slice(0, 4).map((e) => e.c.sku.sku),
+      nota: `Hay ${empatados.length} productos que coinciden con lo que dice el pedido${diferencias.length ? ` (cambia: ${diferencias.join(' / ')})` : ''}. Elegí cuál.`,
+    }
+  }
+  const unico = !segundo
+  const lejos = segundo ? segundo.sobra - mejor.sobra >= 2 : true
+  return {
+    sku: mejor.c.sku.sku,
+    confianza: (unico || lejos ? 'alta' : 'media') as FilaLeida['confianza'],
+    empate: false,
+    parecido: mejor.cubre,
+    alternativas: quedan.slice(1, 4).map((e) => e.c.sku.sku),
+    nota: null as string | null,
+  }
 }
 
 export function leerPedidoPorReglas(texto: string, catalogo: SkuParaLeer[]): FilaLeida[] {
@@ -189,32 +283,21 @@ export function leerPedidoPorReglas(texto: string, catalogo: SkuParaLeer[]): Fil
     const limpia = original.trim()
     if (!limpia) continue
     const n = normalizar(limpia)
-    const linea = { attrs: atributos(n.replace(/\b\d+\s(?:pallets?|palets?|pals?|plts?|botellas?|unidades|u)\b/g, ' ')), palabras: new Set(palabrasClave(n)), plana: n }
     const { pallets: palletsTexto, botellas } = cantidades(limpia)
     const upp = palletsTexto && botellas ? botellas / palletsTexto : null
-    const ranking = claves.map((c) => ({ c, v: puntaje(c, { ...linea, upp }) })).filter((x) => x.v > 0).sort((a, b) => b.v - a.v)
-    const [mejor, segundo] = ranking
+    // Para los atributos se sacan las cantidades ("4872 botellas" no es una capacidad).
+    const sinCantidades = normalizar(numerosEnPalabras(limpia.normalize('NFD').replace(/[̀-ͯ]/g, '').toLowerCase())
+      .replace(/\d{1,3}(?:\.\d{3})+/g, (m) => m.replace(/\./g, '')))
+      .replace(/\b\d+(?:\s\d+)?\s(?:pallets?|palets?|pals?|plts?|pall|botellas?|unidades|unid|uds?|u|frascos?|envases?)\b/g, ' ')
+    const linea: Linea = { attrs: atributos(sinCantidades), palabras: [...new Set(palabrasClave(n))], plana: n, upp }
+    const d = decidir(claves, linea)
     // Línea sin cantidades ni parecido a ningún producto: saludo, firma, etc.
-    if ((!mejor || mejor.v < 0.3) && palletsTexto == null && botellas == null) continue
-
-    let sku: number | null = null
-    let confianza: FilaLeida['confianza'] = 'baja'
-    let nota: string | null = null
-    const margen = mejor ? mejor.v - (segundo?.v ?? 0) : 0
-    if (mejor && mejor.v >= 0.3) {
-      sku = mejor.c.sku.sku
-      const claro = !segundo || segundo.v <= mejor.v * 0.5 // el segundo queda muy lejos
-      confianza = mejor.v >= 0.7 && margen >= 0.1 ? 'alta' : mejor.v >= 0.5 || claro ? 'media' : 'baja'
-      if (confianza === 'baja') nota = 'Es el más parecido, pero no es seguro.'
-    } else {
-      nota = 'No se reconoció el producto. Elegilo a mano o cargá sus "Otros nombres" en SKUs.'
-    }
-    const alternativas = ranking.filter((x) => x.c.sku.sku !== sku && x.v >= 0.2).slice(0, 3).map((x) => x.c.sku.sku)
+    if (d.sku == null && !d.empate && palletsTexto == null && botellas == null && d.parecido < 2) continue
 
     let pallets = palletsTexto
-    const up = sku != null ? mejor.c.sku.unidades_pallet : null
+    const up = d.sku != null ? claves.find((c) => c.sku.sku === d.sku)?.sku.unidades_pallet : null
     if (pallets == null && botellas != null && up) pallets = Math.round((botellas / up) * 100) / 100
-    filas.push({ texto: limpia, sku, pallets, botellas, confianza, nota, alternativas })
+    filas.push({ texto: limpia, sku: d.sku, pallets, botellas, confianza: d.confianza, nota: d.nota, alternativas: d.alternativas, ...(d.empate ? { empate: true } : {}) })
   }
   return filas
 }
