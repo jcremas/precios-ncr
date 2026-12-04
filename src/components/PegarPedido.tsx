@@ -27,6 +27,7 @@ interface Fila {
   confianza: 'alta' | 'media' | 'baja'
   nota: string | null
   alternativas?: number[]
+  empate?: boolean
 }
 
 const fmtUnidades = new Intl.NumberFormat('es-AR')
@@ -98,8 +99,10 @@ export default function PegarPedido({ clienteNombre, mes, precios }: { clienteNo
     const reglas = leerPedidoPorReglas(texto, catalogo)
     const msReglas = performance.now() - t0
     setFilas(aFilas(reglas))
-    // A la IA van las líneas sin reconocer o muy dudosas.
-    const dudosas = reglas.filter((f) => f.sku == null || f.confianza === 'baja')
+    // A la IA van las líneas sin reconocer o muy dudosas. Un empate (ej. Eco o
+    // Pesada cuando el pedido no lo dice) no: la IA tampoco puede saberlo, se
+    // muestran las opciones para elegir.
+    const dudosas = reglas.filter((f) => !f.empate && (f.sku == null || f.confianza === 'baja'))
     if (!reglas.length) return setError('No se encontraron productos en el texto.')
     if (!dudosas.length) return setResumen(`Leído al instante (${fmtMs(msReglas)}), sin usar IA.`)
 
@@ -229,10 +232,10 @@ export default function PegarPedido({ clienteNombre, mes, precios }: { clienteNo
                         {d.dudas.length > 0 && <ul className="mt-1 list-disc pl-4 text-amber-900">{d.dudas.map((x) => <li key={x}>{x}</li>)}</ul>}
                         {d.dudas.length > 0 && (f.alternativas ?? []).length > 0 && (
                           <div className="mt-1 flex flex-wrap items-center gap-1">
-                            <span className="text-muted-foreground">¿O es…?</span>
+                            <span className="text-muted-foreground">{f.sku == null ? '¿Cuál es?' : '¿O es…?'}</span>
                             {(f.alternativas ?? []).map((n) => (
                               <button key={n} type="button" className="rounded border bg-background px-1.5 py-0.5 hover:bg-accent"
-                                onClick={() => cambiar(i, { sku: n, confianza: 'alta', nota: null, alternativas: [...(f.sku != null ? [f.sku] : []), ...(f.alternativas ?? []).filter((x) => x !== n)] })}>
+                                onClick={() => cambiar(i, { sku: n, confianza: 'alta', nota: null, empate: false, alternativas: [...(f.sku != null ? [f.sku] : []), ...(f.alternativas ?? []).filter((x) => x !== n)] })}>
                                 {porSku.get(n)?.descripcion ?? n}
                               </button>
                             ))}
@@ -241,7 +244,7 @@ export default function PegarPedido({ clienteNombre, mes, precios }: { clienteNo
                       </TableCell>
                       <TableCell className="align-top">
                         <Select className="h-8 min-w-64" aria-label={`SKU de la fila ${i + 1}`} value={f.sku ?? ''}
-                          onChange={(e) => cambiar(i, { sku: e.target.value ? Number(e.target.value) : null, confianza: 'alta', nota: null })}>
+                          onChange={(e) => cambiar(i, { sku: e.target.value ? Number(e.target.value) : null, confianza: 'alta', nota: null, empate: false })}>
                           <option value="">— Elegir SKU —</option>
                           {f.sku != null && !activos.some((s) => s.sku === f.sku) && <option value={f.sku}>{f.sku} · {d.s?.descripcion ?? '?'}</option>}
                           {(f.alternativas ?? []).length > 0 && (
